@@ -1,0 +1,144 @@
+//! A query: steps separated by `|`.
+//!
+//!   where qty > 2 | derive total = price * qty | group city: sum(total), count() | sort -sum_total | limit 5
+
+import ops;
+from ops import AggSpec, SortKey, Step;
+
+/// Splits on `sep` outside quotes and backticks; a doubled separator (`||`, the expression's or)
+/// is not one.
+pub fn split_outside_quotes(s: string, sep: char) -> [string] {
+    let out: [string] = [];
+    var quote = ' ';
+    var start = 0;
+    let cs = s.chars();
+    for i in 0..cs.len() {
+        let c = cs[i];
+        if (quote != ' ') {
+            if (c == quote) {
+                quote = ' ';
+            }
+        } else if (c == '"' || c == '\'' || c == '`') {
+            quote = c;
+        } else if (c == sep && !(i + 1 < cs.len() && cs[i + 1] == sep) && !(i > 0 && cs[i - 1] == sep)) {
+            out.push(s.substring(start, i));
+            start = i + 1;
+        }
+    }
+    out.push(s.substring(start, cs.len()));
+    out
+}
+
+fn names(list: string) -> [string] {
+    split_outside_quotes(list, ',')
+        .map(fn(n: string) -> string { n.trim().replace("`", "") })
+        .filter(fn(n: string) -> bool { n != "" })
+}
+
+fn parse_aggs(list: string) -> Result<[AggSpec], string> {
+    let out: [AggSpec] = [];
+    for item in names(list) {
+        let open = item
+            .index_of("(")
+            .ok_or("aggregate '${item}': write it as func(column), e.g. sum(total) or count()")?;
+        if (!item.ends_with(")")) {
+            return Result.Err("aggregate '${item}': missing ')'");
+        }
+        out.push(
+            AggSpec {
+                func: item.substring(0, open).trim(),
+                column: item.substring(open + 1, item.len() - 1).trim()
+            }
+        );
+    }
+    if (out.len() == 0) {
+        return Result.Err("group needs at least one aggregate after ':' (e.g. count())");
+    }
+    Result.Ok(out)
+}
+
+fn after(s: string, word: string) -> string {
+    s.substring(word.len(), s.len()).trim()
+}
+
+fn parse_step(text: string) -> Result<dyn Step, string> {
+    let s = text.trim();
+    // The leading word: `group:` (a group without keys) is the word `group`.
+    var end = 0;
+    let cs = s.chars();
+    while (end < cs.len() && cs[end] >= 'a' && cs[end] <= 'z') {
+        end = end + 1;
+    }
+    let word = s.substring(0, end);
+    if (word == "where") {
+        return Result.Ok(ops.Where { src: after(s, "where") });
+    }
+    if (word == "select") {
+        return Result.Ok(ops.Select { names: names(after(s, "select")) });
+    }
+    if (word == "derive") {
+        let body = after(s, "derive");
+        let eq = body.index_of("=").ok_or("derive: write it as derive name = expression")?;
+        let name = body.substring(0, eq).trim().replace("`", "");
+        if (name == "") {
+            return Result.Err("derive: the new column needs a name");
+        }
+        return Result.Ok(ops.Derive { name: name, src: body.substring(eq + 1, body.len()).trim() });
+    }
+    if (word == "group") {
+        let body = after(s, "group");
+        let colon = body.index_of(":").ok_or("group: write it as group key, key: agg(col), …")?;
+        return Result.Ok(
+            ops.Group {
+                keys: names(body.substring(0, colon)),
+                aggs: parse_aggs(body.substring(colon + 1, body.len()))?
+            }
+        );
+    }
+    if (word == "sort") {
+        let keys = names(after(s, "sort")).map(fn(n: string) -> SortKey {
+            if (n.starts_with("-")) {
+                SortKey { name: n.substring(1, n.len()).trim(), desc: true }
+            } else {
+                SortKey { name: n, desc: false }
+            }
+        });
+        if (keys.len() == 0) {
+            return Result.Err("sort: which columns? (a leading - sorts descending)");
+        }
+        return Result.Ok(ops.Sort { keys: keys });
+    }
+    if (word == "limit") {
+        let n = parse_int(after(s, "limit")).ok_or("limit: not a number: ${after(s, "limit")}")?;
+        return Result.Ok(ops.Limit { n: n });
+    }
+    if (word == "distinct" && s == "distinct") {
+        return Result.Ok(ops.Distinct { });
+    }
+    if (word == "join" || (word == "left" && after(s, "left").starts_with("join"))) {
+        let left = word == "left";
+        let body = if (left) { after(after(s, "left"), "join") } else { after(s, "join") };
+        let on = body.last_index_of(" on ").ok_or("join: write it as join FILE on column")?;
+        return Result.Ok(
+            ops.Join {
+                path: body.substring(0, on).trim(),
+                on: body.substring(on + 4, body.len()).trim(),
+                left: left
+            }
+        );
+    }
+    Result.Err(
+        "unknown step '${word}' (steps: where, select, derive, group, sort, limit, distinct, join, left join)"
+    )
+}
+
+pub fn parse(q: string) -> Result<[dyn Step], string> {
+    let steps: [dyn Step] = [];
+    if (q.trim() == "") {
+        return Result.Ok(steps);
+    }
+    for part in split_outside_quotes(q, '|') {
+        steps.push(parse_step(part)?);
+    }
+    Result.Ok(steps)
+}

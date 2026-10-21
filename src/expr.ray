@@ -1,0 +1,497 @@
+//! Expressions over a row, for `where` and `derive`:
+//!
+//!   price * qty > 100 && city == "Madrid"
+//!   starts_with(lower(name), "a") or not contains(email, "@")
+//!   coalesce(discount, 0) / 100
+//!   `unit price` * 1.21                  -- backticks for column names that are not identifiers
+//!
+//! Columns are resolved to indices when parsing, so an unknown name is an error before any row
+//! is read. Nulls propagate through arithmetic and ordering comparisons (whose result is then
+//! null, which a filter reads as false); `==`/`!=` compare them as values (`x == null`).
+
+import std/math;
+import value;
+from value import Row, Value;
+
+pub enum Expr {
+    Lit(Value),
+    Col(int),
+    Neg(Expr),
+    Not(Expr),
+    Bin(string, Expr, Expr),
+    Call(string, [Expr]),
+}
+
+// ---- lexer ----
+
+enum Tok {
+    Num(string),
+    Text(string),
+    Ident(string),
+    Op(string),
+    End,
+}
+
+fn is_ident_char(c: char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+fn lex(src: string) -> Result<[Tok], string> {
+    let out: [Tok] = [];
+    let cs = src.chars();
+    var i = 0;
+    while (i < cs.len()) {
+        let c = cs[i];
+        if (c == ' ' || c == '\t' || c == '\n') {
+            i = i + 1;
+        } else if (c >= '0' && c <= '9') {
+            let start = i;
+            while (i < cs.len() && ((cs[i] >= '0' && cs[i] <= '9') || cs[i] == '.')) {
+                i = i + 1;
+            }
+            out.push(Tok.Num(src.substring(start, i)));
+        } else if (c == '"' || c == '\'' || c == '`') {
+            let start = i + 1;
+            i = i + 1;
+            while (i < cs.len() && cs[i] != c) {
+                i = i + 1;
+            }
+            if (i >= cs.len()) {
+                return Result.Err("unterminated ${to_string(c)} in: ${src}");
+            }
+            let body = src.substring(start, i);
+            out.push(if (c == '`') { Tok.Ident(body) } else { Tok.Text(body) });
+            i = i + 1;
+        } else if (is_ident_char(c)) {
+            let start = i;
+            while (i < cs.len() && is_ident_char(cs[i])) {
+                i = i + 1;
+            }
+            out.push(Tok.Ident(src.substring(start, i)));
+        } else {
+            let two = if (i + 1 < cs.len()) { src.substring(i, i + 2) } else { "" };
+            if (["==", "!=", "<=", ">=", "&&", "||"].contains(two)) {
+                out.push(Tok.Op(two));
+                i = i + 2;
+            } else if ("+-*/%<>()!,=".contains(to_string(c))) {
+                out.push(Tok.Op(to_string(c)));
+                i = i + 1;
+            } else {
+                return Result.Err("unexpected '${to_string(c)}' in: ${src}");
+            }
+        }
+    }
+    out.push(Tok.End);
+    Result.Ok(out)
+}
+
+// ---- parser ----
+
+struct Parser {
+    toks: [Tok],
+    pos: int,
+    names: [string],
+    src: string,
+}
+
+fn peek(p: Parser) -> Tok {
+    p.toks[p.pos]
+}
+
+fn peek_op(p: Parser) -> string {
+    match (peek(p)) {
+        Tok.Op(o) => o,
+        Tok.Ident(w) => if (w == "and") {
+            "&&"
+        } else if (w == "or") {
+            "||"
+        } else if (w == "not") {
+            "!"
+        } else {
+            ""
+        },
+        _ => "",
+    }
+}
+
+fn advance(p: Parser) {
+    p.pos = p.pos + 1;
+}
+
+fn expect_op(p: Parser, op: string) -> Result<int, string> {
+    if (peek_op(p) != op) {
+        return Result.Err("expected '${op}' in: ${p.src}");
+    }
+    advance(p);
+    Result.Ok(0)
+}
+
+/// Binding power of a binary operator (0 = not one).
+fn power(op: string) -> int {
+    if (op == "||") {
+        1
+    } else if (op == "&&") {
+        2
+    } else if (["==", "!=", "<", "<=", ">", ">="].contains(op)) {
+        3
+    } else if (op == "+" || op == "-") {
+        4
+    } else if (op == "*" || op == "/" || op == "%") {
+        5
+    } else {
+        0
+    }
+}
+
+fn parse_expr(p: Parser, min: int) -> Result<Expr, string> {
+    var left = parse_unary(p)?;
+    while (true) {
+        let op = peek_op(p);
+        let bp = power(op);
+        if (bp == 0 || bp <= min) {
+            break;
+        }
+        advance(p);
+        let right = parse_expr(p, bp)?;
+        left = Expr.Bin(op, left, right);
+    }
+    Result.Ok(left)
+}
+
+fn parse_unary(p: Parser) -> Result<Expr, string> {
+    let op = peek_op(p);
+    if (op == "-") {
+        advance(p);
+        return Result.Ok(Expr.Neg(parse_unary(p)?));
+    }
+    if (op == "!") {
+        advance(p);
+        return Result.Ok(Expr.Not(parse_unary(p)?));
+    }
+    parse_primary(p)
+}
+
+const FUNCTIONS: [string] = [
+    "lower",
+    "upper",
+    "trim",
+    "len",
+    "abs",
+    "round",
+    "floor",
+    "ceil",
+    "coalesce",
+    "contains",
+    "starts_with",
+    "ends_with",
+    "if",
+    "int",
+    "float",
+    "text"
+];
+
+fn parse_primary(p: Parser) -> Result<Expr, string> {
+    let t = peek(p);
+    advance(p);
+    match (t) {
+        Tok.Num(s) => match (parse_int(s)) {
+            Option.Some(i) => Result.Ok(Expr.Lit(Value.Int(i))),
+            Option.None => match (parse_float(s)) {
+                Option.Some(f) => Result.Ok(Expr.Lit(Value.Float(f))),
+                Option.None => Result.Err("not a number: ${s}"),
+            },
+        },
+        Tok.Text(s) => Result.Ok(Expr.Lit(Value.Str(s))),
+        Tok.Op(o) => {
+            if (o != "(") {
+                return Result.Err("unexpected '${o}' in: ${p.src}");
+            }
+            let e = parse_expr(p, 0)?;
+            expect_op(p, ")")?;
+            Result.Ok(e)
+        },
+        Tok.Ident(w) => {
+            if (peek_op(p) == "(" && FUNCTIONS.contains(w)) {
+                advance(p);
+                let args: [Expr] = [];
+                if (peek_op(p) != ")") {
+                    args.push(parse_expr(p, 0)?);
+                    while (peek_op(p) == ",") {
+                        advance(p);
+                        args.push(parse_expr(p, 0)?);
+                    }
+                }
+                expect_op(p, ")")?;
+                return Result.Ok(Expr.Call(w, args));
+            }
+            if (w == "true" || w == "false") {
+                return Result.Ok(Expr.Lit(Value.Bool(w == "true")));
+            }
+            if (w == "null") {
+                return Result.Ok(Expr.Lit(Value.Null));
+            }
+            match (p.names.position(w)) {
+                Option.Some(i) => Result.Ok(Expr.Col(i)),
+                Option.None => if (peek_op(p) == "(") {
+                    Result.Err("unknown function '${w}' (functions: ${join(FUNCTIONS, ", ")})")
+                } else {
+                    Result.Err("no column '${w}' (columns: ${join(p.names, ", ")})")
+                },
+            }
+        },
+        Tok.End => Result.Err("unexpected end of: ${p.src}"),
+    }
+}
+
+/// Parses `src` against the column `names`.
+pub fn parse(src: string, names: [string]) -> Result<Expr, string> {
+    let p = Parser { toks: lex(src)?, pos: 0, names: names, src: src };
+    let e = parse_expr(p, 0)?;
+    match (peek(p)) {
+        Tok.End => Result.Ok(e),
+        _ => Result.Err("unexpected text after the expression in: ${src}"),
+    }
+}
+
+// ---- evaluation ----
+
+fn kind_word(v: Value) -> string {
+    match (v) {
+        Value.Null => "null",
+        Value.Bool(_) => "bool",
+        Value.Int(_) => "int",
+        Value.Float(_) => "float",
+        Value.Str(_) => "text",
+    }
+}
+
+fn arith(op: string, a: Value, b: Value) -> Result<Value, string> {
+    if (value.is_null(a) || value.is_null(b)) {
+        return Result.Ok(Value.Null);
+    }
+    if (op == "+") {
+        if let Value.Str(x) = a {
+            if let Value.Str(y) = b {
+                return Result.Ok(Value.Str(x + y));
+            }
+        }
+    }
+    if (!value.is_number(a) || !value.is_number(b)) {
+        return Result.Err("'${op}' needs numbers, not ${kind_word(a)} and ${kind_word(b)}");
+    }
+    if let Value.Int(x) = a {
+        if let Value.Int(y) = b {
+            if (op == "+") {
+                return Result.Ok(Value.Int(x + y));
+            }
+            if (op == "-") {
+                return Result.Ok(Value.Int(x - y));
+            }
+            if (op == "*") {
+                return Result.Ok(Value.Int(x * y));
+            }
+            if (op == "%") {
+                if (y == 0) {
+                    return Result.Ok(Value.Null);
+                }
+                return Result.Ok(Value.Int(x % y));
+            }
+        }
+    }
+    let x = value.num(a);
+    let y = value.num(b);
+    if (op == "+") {
+        Result.Ok(Value.Float(x + y))
+    } else if (op == "-") {
+        Result.Ok(Value.Float(x - y))
+    } else if (op == "*") {
+        Result.Ok(Value.Float(x * y))
+    } else if (y == 0.0) {
+        // Division by zero is null, as in SQL, not an error that stops the whole table.
+        Result.Ok(Value.Null)
+    } else if (op == "/") {
+        Result.Ok(Value.Float(x / y))
+    } else {
+        Result.Ok(Value.Float(x - y * math.floor(x / y)))
+    }
+}
+
+fn compare(op: string, a: Value, b: Value) -> Result<Value, string> {
+    // `.eq()`, not `==`: the operator ignores `impl Eq for Value` and would say 2 != 2.0
+    // (finding #206).
+    if (op == "==") {
+        return Result.Ok(Value.Bool(a.eq(b)));
+    }
+    if (op == "!=") {
+        return Result.Ok(Value.Bool(!a.eq(b)));
+    }
+    if (value.is_null(a) || value.is_null(b)) {
+        return Result.Ok(Value.Null);
+    }
+    let same = (value.is_number(a) && value.is_number(b)) || kind_word(a) == kind_word(b);
+    if (!same) {
+        return Result.Err("cannot compare ${kind_word(a)} '${a}' with ${kind_word(b)} '${b}'");
+    }
+    let r = if (op == "<") {
+        a.less(b)
+    } else if (op == "<=") {
+        !b.less(a)
+    } else if (op == ">") {
+        b.less(a)
+    } else {
+        !a.less(b)
+    };
+    Result.Ok(Value.Bool(r))
+}
+
+fn text_arg(name: string, v: Value) -> Result<string, string> {
+    match (v) {
+        Value.Str(s) => Result.Ok(s),
+        Value.Null => Result.Ok(""),
+        _ => Result.Err("${name}() needs text, not ${kind_word(v)}"),
+    }
+}
+
+fn arity(name: string, args: [Value], n: int) -> Result<int, string> {
+    if (args.len() != n) {
+        return Result.Err("${name}() takes ${n} argument(s), got ${args.len()}");
+    }
+    Result.Ok(0)
+}
+
+fn call(name: string, args: [Value]) -> Result<Value, string> {
+    if (name == "coalesce") {
+        for a in args {
+            if (!value.is_null(a)) {
+                return Result.Ok(a);
+            }
+        }
+        return Result.Ok(Value.Null);
+    }
+    if (name == "if") {
+        arity(name, args, 3)?;
+        return Result.Ok(if (value.truthy(args[0])) { args[1] } else { args[2] });
+    }
+    if (name == "contains" || name == "starts_with" || name == "ends_with") {
+        arity(name, args, 2)?;
+        if (value.is_null(args[0])) {
+            return Result.Ok(Value.Null);
+        }
+        let s = text_arg(name, args[0])?;
+        let x = text_arg(name, args[1])?;
+        let r = if (name == "contains") {
+            s.contains(x)
+        } else if (name == "starts_with") {
+            s.starts_with(x)
+        } else {
+            s.ends_with(x)
+        };
+        return Result.Ok(Value.Bool(r));
+    }
+    if (name == "round" && args.len() == 2) {
+        if (value.is_null(args[0])) {
+            return Result.Ok(Value.Null);
+        }
+        let scale = math.pow(10.0, value.num(args[1]));
+        return Result.Ok(Value.Float(math.round(value.num(args[0]) * scale) / scale));
+    }
+    arity(name, args, 1)?;
+    let v = args[0];
+    if (value.is_null(v)) {
+        return Result.Ok(Value.Null);
+    }
+    if (name == "text") {
+        return Result.Ok(Value.Str(to_string(v)));
+    }
+    if (name == "lower" || name == "upper" || name == "trim" || name == "len") {
+        let s = text_arg(name, v)?;
+        return Result.Ok(if (name == "lower") {
+            Value.Str(s.to_lower())
+        } else if (name == "upper") {
+            Value.Str(s.to_upper())
+        } else if (name == "trim") {
+            Value.Str(s.trim())
+        } else {
+            Value.Int(s.len())
+        });
+    }
+    if (name == "int" || name == "float") {
+        let f = match (v) {
+            Value.Str(s) => match (parse_float(s.trim())) {
+                Option.Some(x) => x,
+                Option.None => return Result.Ok(Value.Null),
+            },
+            Value.Bool(b) => if (b) { 1.0 } else { 0.0 },
+            other => value.num(other),
+        };
+        return Result.Ok(if (name == "int") { Value.Int(f as int) } else { Value.Float(f) });
+    }
+    if (!value.is_number(v)) {
+        return Result.Err("${name}() needs a number, not ${kind_word(v)}");
+    }
+    if let Value.Int(i) = v {
+        return Result.Ok(
+            if (name == "abs") { Value.Int(if (i < 0) { -i } else { i }) } else { Value.Int(i) }
+        );
+    }
+    let x = value.num(v);
+    Result.Ok(Value.Float(if (name == "abs") {
+        math.abs(x)
+    } else if (name == "round") {
+        math.round(x)
+    } else if (name == "floor") {
+        math.floor(x)
+    } else {
+        math.ceil(x)
+    }))
+}
+
+pub fn eval(e: Expr, row: Row) -> Result<Value, string> {
+    match (e) {
+        Expr.Lit(v) => Result.Ok(v),
+        Expr.Col(i) => Result.Ok(row[i]),
+        Expr.Neg(x) => {
+            let v = eval(x, row)?;
+            match (v) {
+                Value.Int(i) => Result.Ok(Value.Int(-i)),
+                Value.Float(f) => Result.Ok(Value.Float(-f)),
+                Value.Null => Result.Ok(Value.Null),
+                other => Result.Err("'-' needs a number, not ${kind_word(other)}"),
+            }
+        },
+        Expr.Not(x) => {
+            let v = eval(x, row)?;
+            if (value.is_null(v)) {
+                Result.Ok(Value.Null)
+            } else {
+                Result.Ok(Value.Bool(!value.truthy(v)))
+            }
+        },
+        Expr.Bin(op, l, r) => {
+            if (op == "&&") {
+                let a = eval(l, row)?;
+                if (!value.truthy(a)) {
+                    return Result.Ok(Value.Bool(false));
+                }
+                return Result.Ok(Value.Bool(value.truthy(eval(r, row)?)));
+            }
+            if (op == "||") {
+                let a = eval(l, row)?;
+                if (value.truthy(a)) {
+                    return Result.Ok(Value.Bool(true));
+                }
+                return Result.Ok(Value.Bool(value.truthy(eval(r, row)?)));
+            }
+            let a = eval(l, row)?;
+            let b = eval(r, row)?;
+            if (power(op) == 3) { compare(op, a, b) } else { arith(op, a, b) }
+        },
+        Expr.Call(name, args) => {
+            let vs: [Value] = [];
+            for a in args {
+                vs.push(eval(a, row)?);
+            }
+            call(name, vs)
+        },
+    }
+}

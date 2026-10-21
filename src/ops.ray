@@ -1,0 +1,344 @@
+//! The steps of a query. Each is a type implementing `Step`; a query is a `[dyn Step]` applied in
+//! order, each one taking a table and returning a new one.
+
+import std/collections/dict;
+import std/fs;
+import agg;
+import expr;
+import table;
+import value;
+from expr import Expr;
+from table import Table;
+from value import Row, Value;
+
+pub trait Step {
+    fn apply(self, t: Table) -> Result<Table, string>;
+    fn describe(self) -> string;
+}
+
+// ---- generic helpers ----
+
+/// A composite key: several values compared and hashed together.
+pub struct Key {
+    vals: [Value],
+}
+
+impl Eq for Key {
+    fn eq(self, other: Key) -> bool {
+        if (self.vals.len() != other.vals.len()) {
+            return false;
+        }
+        for i in 0..self.vals.len() {
+            // `.eq()`: `!=` would compare the variants, not use `impl Eq for Value` (#206).
+            if (!self.vals[i].eq(other.vals[i])) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Hash for Key {
+    fn hash(self) -> int {
+        var h: u64 = 17;
+        for v in self.vals {
+            h = h * (31 as u64) + (v.hash() as u64);
+        }
+        h as int
+    }
+}
+
+/// Buckets `xs` by `key`, keeping the order in which keys first appear.
+pub fn bucket<K: Hash + Eq, T>(xs: [T], key: fn(T) -> K) -> ([K], dict.Dict<K, [T]>) {
+    let order: [K] = [];
+    let d: dict.Dict<K, [T]> = dict.new();
+    for x in xs {
+        let k = key(x);
+        match (dict.get(d, k)) {
+            Option.Some(list) => list.push(x),
+            Option.None => {
+                order.push(k);
+                dict.insert(d, k, [x]);
+            },
+        }
+    }
+    (order, d)
+}
+
+fn columns(t: Table, names: [string]) -> Result<[int], string> {
+    let out: [int] = [];
+    for n in names {
+        out.push(table.index_of(t, n)?);
+    }
+    Result.Ok(out)
+}
+
+// ---- where ----
+
+pub struct Where {
+    src: string,
+}
+
+impl Step for Where {
+    fn apply(self, t: Table) -> Result<Table, string> {
+        let e = expr.parse(self.src, t.names)?;
+        let rows: [Row] = [];
+        for r in t.rows {
+            if (value.truthy(expr.eval(e, r)?)) {
+                rows.push(r);
+            }
+        }
+        Result.Ok(Table { names: t.names, kinds: t.kinds, rows: rows })
+    }
+
+    fn describe(self) -> string {
+        "where ${self.src}"
+    }
+}
+
+// ---- select ----
+
+pub struct Select {
+    names: [string],
+}
+
+impl Step for Select {
+    fn apply(self, t: Table) -> Result<Table, string> {
+        let idx = columns(t, self.names)?;
+        let rows = t.rows.map(fn(r: Row) -> Row { idx.map(fn(i: int) -> Value { r[i] }) });
+        Result.Ok(
+            Table {
+                names: self.names,
+                kinds: idx.map(fn(i: int) -> value.Kind { t.kinds[i] }),
+                rows: rows
+            }
+        )
+    }
+
+    fn describe(self) -> string {
+        "select ${join(self.names, ", ")}"
+    }
+}
+
+// ---- derive ----
+
+pub struct Derive {
+    name: string,
+    src: string,
+}
+
+impl Step for Derive {
+    fn apply(self, t: Table) -> Result<Table, string> {
+        let e = expr.parse(self.src, t.names)?;
+        let replace = t.names.position(self.name);
+        let rows: [Row] = [];
+        for r in t.rows {
+            let v = expr.eval(e, r)?;
+            let out = [] + r;
+            match (replace) {
+                Option.Some(i) => out[i] = v,
+                Option.None => out.push(v),
+            }
+            rows.push(out);
+        }
+        let names = match (replace) {
+            Option.Some(_) => t.names,
+            Option.None => t.names + [self.name],
+        };
+        Result.Ok(table.from_rows(names, rows))
+    }
+
+    fn describe(self) -> string {
+        "derive ${self.name} = ${self.src}"
+    }
+}
+
+// ---- group ----
+
+/// One aggregate of a `group` step: `sum(total)`, `count()`.
+pub struct AggSpec {
+    func: string,
+    column: string,
+}
+
+pub fn agg_name(a: AggSpec) -> string {
+    if (a.column == "") { a.func } else { "${a.func}_${a.column}" }
+}
+
+pub struct Group {
+    keys: [string],
+    aggs: [AggSpec],
+}
+
+impl Step for Group {
+    fn apply(self, t: Table) -> Result<Table, string> {
+        let key_idx = columns(t, self.keys)?;
+        let agg_idx: [int] = [];
+        for a in self.aggs {
+            if (a.column == "") {
+                if (a.func != "count") {
+                    return Result.Err("${a.func}() needs a column");
+                }
+                agg_idx.push(-1);
+            } else {
+                agg_idx.push(table.index_of(t, a.column)?);
+            }
+            // Fail on an unknown aggregate before reading any row.
+            agg.make(a.func, true)?;
+        }
+        let (order, groups) = bucket(t.rows, fn(r: Row) -> Key { Key { vals: key_idx.map(fn(i: int) -> Value { r[i] }) } });
+        let rows: [Row] = [];
+        for k in order {
+            let members = dict.get(groups, k).unwrap();
+            let states: [dyn agg.Agg] = [];
+            for a in self.aggs {
+                states.push(agg.make(a.func, a.column == "")?);
+            }
+            for r in members {
+                for j in 0..states.len() {
+                    let col = agg_idx[j];
+                    states[j].add(if (col < 0) { Value.Null } else { r[col] });
+                }
+            }
+            rows.push(k.vals + states.map(fn(s: dyn agg.Agg) -> Value { s.result() }));
+        }
+        Result.Ok(table.from_rows(self.keys + self.aggs.map(agg_name), rows))
+    }
+
+    fn describe(self) -> string {
+        let aggs = self.aggs.map(fn(a: AggSpec) -> string { "${a.func}(${a.column})" });
+        "group ${join(self.keys, ", ")}: ${join(aggs, ", ")}"
+    }
+}
+
+// ---- sort ----
+
+pub struct SortKey {
+    name: string,
+    desc: bool,
+}
+
+pub struct Sort {
+    keys: [SortKey],
+}
+
+/// Whether row `a` goes before row `b` under the keys (nulls first ascending, last descending).
+fn before(a: Row, b: Row, idx: [int], desc: [bool]) -> bool {
+    for k in 0..idx.len() {
+        let x = a[idx[k]];
+        let y = b[idx[k]];
+        if (x.less(y)) {
+            return !desc[k];
+        }
+        if (y.less(x)) {
+            return desc[k];
+        }
+    }
+    false
+}
+
+impl Step for Sort {
+    fn apply(self, t: Table) -> Result<Table, string> {
+        let idx = columns(t, self.keys.map(fn(k: SortKey) -> string { k.name }))?;
+        let desc = self.keys.map(fn(k: SortKey) -> bool { k.desc });
+        let rows = sort_by(t.rows, fn(a: Row, b: Row) -> bool { before(a, b, idx, desc) });
+        Result.Ok(Table { names: t.names, kinds: t.kinds, rows: rows })
+    }
+
+    fn describe(self) -> string {
+        let ks = self.keys.map(fn(k: SortKey) -> string {
+            if (k.desc) { "-${k.name}" } else { k.name }
+        });
+        "sort ${join(ks, ", ")}"
+    }
+}
+
+// ---- limit, distinct ----
+
+pub struct Limit {
+    n: int,
+}
+
+impl Step for Limit {
+    fn apply(self, t: Table) -> Result<Table, string> {
+        Result.Ok(Table { names: t.names, kinds: t.kinds, rows: t.rows.slice(0, self.n) })
+    }
+
+    fn describe(self) -> string {
+        "limit ${self.n}"
+    }
+}
+
+pub struct Distinct { }
+
+impl Step for Distinct {
+    fn apply(self, t: Table) -> Result<Table, string> {
+        let (order, _) = bucket(t.rows, fn(r: Row) -> Key { Key { vals: r } });
+        Result.Ok(
+            Table { names: t.names, kinds: t.kinds, rows: order.map(fn(k: Key) -> Row { k.vals }) }
+        )
+    }
+
+    fn describe(self) -> string {
+        "distinct"
+    }
+}
+
+// ---- join ----
+
+pub struct Join {
+    path: string,
+    on: string,
+    left: bool,
+}
+
+impl Step for Join {
+    fn apply(self, t: Table) -> Result<Table, string> {
+        let text = fs.read_file(self.path)
+            .map_err(fn(e: string) -> string { "join ${self.path}: ${e}" })?;
+        let other = table.from_csv(text)
+            .map_err(fn(e: string) -> string { "join ${self.path}: ${e}" })?;
+        let li = table.index_of(t, self.on)?;
+        let ri = table.index_of(other, self.on)
+            .map_err(fn(e: string) -> string { "join ${self.path}: ${e}" })?;
+        let (_, index) = bucket(other.rows, fn(r: Row) -> Value { r[ri] });
+        // The other table's columns, without its key; a name already taken gets a suffix.
+        let extra: [int] = [];
+        let names = [] + t.names;
+        for j in 0..other.names.len() {
+            if (j != ri) {
+                extra.push(j);
+                let n = other.names[j];
+                names.push(if (names.contains(n)) { "${n}_2" } else { n });
+            }
+        }
+        let nulls: Row = extra.map(fn(j: int) -> Value { Value.Null });
+        let rows: [Row] = [];
+        for r in t.rows {
+            match (dict.get(index, r[li])) {
+                Option.Some(matches) => {
+                    for m in matches {
+                        rows.push(r + extra.map(fn(j: int) -> Value { m[j] }));
+                    }
+                },
+                Option.None => if (self.left) {
+                    rows.push(r + nulls);
+                },
+            }
+        }
+        Result.Ok(table.from_rows(names, rows))
+    }
+
+    fn describe(self) -> string {
+        "${if (self.left) { "left " } else { "" }}join ${self.path} on ${self.on}"
+    }
+}
+
+/// Runs the steps in order.
+pub fn run(t: Table, steps: [dyn Step]) -> Result<Table, string> {
+    var cur = t;
+    for s in steps {
+        cur = s.apply(cur).map_err(fn(e: string) -> string { "${s.describe()}: ${e}" })?;
+    }
+    Result.Ok(cur)
+}

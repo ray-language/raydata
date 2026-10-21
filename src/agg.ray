@@ -1,0 +1,156 @@
+//! Aggregates for `group`: each is a type implementing `Agg`, kept behind `dyn Agg` so a group
+//! holds whatever list the query asked for. Nulls are skipped (except by `count()`, which counts
+//! rows; `count(x)` counts non-null values).
+
+import std/collections/set;
+import value;
+from value import Value;
+
+pub trait Agg {
+    fn add(self, v: Value);
+    fn result(self) -> Value;
+}
+
+struct Count {
+    rows: bool,
+    n: int,
+}
+
+impl Agg for Count {
+    fn add(self, v: Value) {
+        if (self.rows || !value.is_null(v)) {
+            self.n = self.n + 1;
+        }
+    }
+
+    fn result(self) -> Value {
+        Value.Int(self.n)
+    }
+}
+
+/// Sum and mean: integers stay integers while every value is one.
+struct Sum {
+    ints: int,
+    floats: float,
+    all_int: bool,
+    n: int,
+    mean: bool,
+}
+
+impl Agg for Sum {
+    fn add(self, v: Value) {
+        match (v) {
+            Value.Int(i) => {
+                self.ints = self.ints + i;
+                self.n = self.n + 1;
+            },
+            Value.Float(f) => {
+                self.floats = self.floats + f;
+                self.all_int = false;
+                self.n = self.n + 1;
+            },
+            _ => { },
+        }
+    }
+
+    fn result(self) -> Value {
+        if (self.n == 0) {
+            return Value.Null;
+        }
+        let total = (self.ints as float) + self.floats;
+        if (self.mean) {
+            Value.Float(total / (self.n as float))
+        } else if (self.all_int) {
+            Value.Int(self.ints)
+        } else {
+            Value.Float(total)
+        }
+    }
+}
+
+/// Min and max use the values' order (`impl Ord for Value`), so they work on text too.
+struct Extreme {
+    best: Value,
+    max: bool,
+}
+
+impl Agg for Extreme {
+    fn add(self, v: Value) {
+        if (value.is_null(v)) {
+            return;
+        }
+        if (value.is_null(self.best)
+            || (self.max && self.best.less(v))
+            || (!self.max && v.less(self.best))) {
+            self.best = v;
+        }
+    }
+
+    fn result(self) -> Value {
+        self.best
+    }
+}
+
+struct Distinct {
+    seen: set.Set<Value>,
+}
+
+impl Agg for Distinct {
+    fn add(self, v: Value) {
+        if (!value.is_null(v)) {
+            set.add(self.seen, v);
+        }
+    }
+
+    fn result(self) -> Value {
+        Value.Int(set.size(self.seen))
+    }
+}
+
+/// The median keeps every value and sorts them at the end.
+struct Median {
+    values: [Value],
+}
+
+impl Agg for Median {
+    fn add(self, v: Value) {
+        if (value.is_number(v)) {
+            self.values.push(v);
+        }
+    }
+
+    fn result(self) -> Value {
+        let n = self.values.len();
+        if (n == 0) {
+            return Value.Null;
+        }
+        let s = sort(self.values);
+        if (n % 2 == 1) {
+            Value.Float(value.num(s[n / 2]))
+        } else {
+            Value.Float((value.num(s[n / 2 - 1]) + value.num(s[n / 2])) / 2.0)
+        }
+    }
+}
+
+pub const NAMES: [string] = ["count", "sum", "mean", "min", "max", "distinct", "median"];
+
+/// A fresh aggregate by name.
+pub fn make(name: string, counts_rows: bool) -> Result<dyn Agg, string> {
+    if (name == "count") {
+        return Result.Ok(Count { rows: counts_rows, n: 0 });
+    }
+    if (name == "sum" || name == "mean") {
+        return Result.Ok(Sum { ints: 0, floats: 0.0, all_int: true, n: 0, mean: name == "mean" });
+    }
+    if (name == "min" || name == "max") {
+        return Result.Ok(Extreme { best: Value.Null, max: name == "max" });
+    }
+    if (name == "distinct") {
+        return Result.Ok(Distinct { seen: set.new() });
+    }
+    if (name == "median") {
+        return Result.Ok(Median { values: [] });
+    }
+    Result.Err("unknown aggregate '${name}' (aggregates: ${join(NAMES, ", ")})")
+}

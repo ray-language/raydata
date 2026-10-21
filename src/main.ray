@@ -1,0 +1,132 @@
+//! raydata: query CSV files from the command line.
+//!
+//!   raydata sales.csv "where qty > 2 | derive total = price * qty | group city: sum(total), count() | sort -sum_total"
+//!   raydata sales.csv --schema
+//!   cat sales.csv | raydata - "limit 5" -f json
+
+import std/fs;
+import std/io;
+import std/text;
+import output;
+import ops;
+import query;
+import table;
+
+const VERSION: string = "0.1.0";
+
+const USAGE: string = `usage: raydata FILE [QUERY] [-f table|csv|json|md] [--schema] [--explain]
+  FILE is a CSV file with a header row, or - for stdin. Column types are inferred.
+
+  QUERY is a list of steps separated by |:
+    where EXPR                 keep the rows where EXPR is true
+    select a, b                these columns, in this order
+    derive name = EXPR         a new (or replaced) column
+    group a, b: agg(col), …    one row per key; count() sum mean min max distinct median
+    group: agg(col), …         one row for the whole table
+    sort a, -b                 ascending, or descending with -
+    limit N                    the first N rows
+    distinct                   drop repeated rows
+    join FILE on col           inner join with another CSV; left join FILE on col keeps all
+
+  EXPR: columns (backticks for odd names), numbers, "text", true, false, null,
+    + - * / %, == != < <= > >=, && || ! (or and, or, not), and
+    lower upper trim len abs round floor ceil coalesce contains starts_with ends_with if int float text`;
+
+fn read_input(path: string) -> Result<string, string> {
+    if (path == "-") {
+        let lines: [string] = [];
+        while (true) {
+            match (input()) {
+                Option.Some(l) => lines.push(l),
+                Option.None => break,
+            }
+        }
+        return Result.Ok(join(lines, "\n"));
+    }
+    fs.read_file(path).map_err(fn(e: string) -> string { "${path}: ${e}" })
+}
+
+fn schema(t: table.Table) {
+    let rows: [[string]] = [["column", "type", "nulls", "distinct", "min", "max"]];
+    for c in table.schema(t) {
+        rows.push(
+            [
+                c.name,
+                c.kind,
+                to_string(c.nulls),
+                to_string(c.distinct),
+                to_string(c.min),
+                to_string(c.max)
+            ]
+        );
+    }
+    let widths: [int] = [0, 0, 0, 0, 0, 0];
+    for r in rows {
+        for i in 0..r.len() {
+            if (r[i].len() > widths[i]) {
+                widths[i] = r[i].len();
+            }
+        }
+    }
+    for r in rows {
+        let parts: [string] = [];
+        for i in 0..r.len() {
+            parts.push(text.pad_right(r[i], widths[i], " "));
+        }
+        print(join(parts, "  "));
+    }
+    print("(${t.rows.len()} rows)");
+}
+
+fn run(argv: [string]) -> Result<int, string> {
+    var format = "table";
+    var show_schema = false;
+    var explain = false;
+    let rest: [string] = [];
+    var i = 0;
+    while (i < argv.len()) {
+        let a = argv[i];
+        if (a == "-f" && i + 1 < argv.len()) {
+            format = argv[i + 1];
+            i = i + 1;
+        } else if (a == "--schema") {
+            show_schema = true;
+        } else if (a == "--explain") {
+            explain = true;
+        } else if (a == "--version") {
+            print("raydata ${VERSION}");
+            return Result.Ok(0);
+        } else {
+            rest.push(a);
+        }
+        i = i + 1;
+    }
+    if (rest.len() == 0 || rest.len() > 2) {
+        return Result.Err(USAGE);
+    }
+    let steps = query.parse(if (rest.len() == 2) { rest[1] } else { "" })?;
+    if (explain) {
+        for s in steps {
+            print(s.describe());
+        }
+        return Result.Ok(0);
+    }
+    let t = table.from_csv(read_input(rest[0])?)?;
+    let result = ops.run(t, steps)?;
+    if (show_schema) {
+        schema(result);
+        return Result.Ok(0);
+    }
+    print(output.render(result, format)?);
+    Result.Ok(0)
+}
+
+fn main() -> int {
+    match (run(args())) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            eprint("raydata: ${e}");
+            2
+        },
+    }
+}

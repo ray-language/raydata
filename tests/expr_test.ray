@@ -1,0 +1,84 @@
+// The expression language: precedence, nulls, types and functions.
+
+import expr;
+from value import Value;
+
+const NAMES: [string] = ["price", "qty", "city", "discount", "unit price"];
+
+fn row() -> [Value] {
+    [Value.Float(49.9), Value.Int(3), Value.Str("Madrid"), Value.Null, Value.Int(10)]
+}
+
+fn ev(src: string) -> Value {
+    expr.eval(expr.parse(src, NAMES).unwrap(), row()).unwrap()
+}
+
+fn err(src: string) -> string {
+    match (expr.parse(src, NAMES)) {
+        Result.Err(e) => e,
+        Result.Ok(e) => match (expr.eval(e, row())) {
+            Result.Err(m) => m,
+            Result.Ok(v) => panic("'${src}' gave ${v}, not an error"),
+        },
+    }
+}
+
+@test
+fn arithmetic_and_precedence() {
+    assert_eq(ev("1 + 2 * 3"), Value.Int(7));
+    assert_eq(ev("(1 + 2) * 3"), Value.Int(9));
+    assert_eq(ev("qty * 2 - 1"), Value.Int(5));
+    assert_eq(ev("7 % 4"), Value.Int(3));
+    // Division always gives a float.
+    assert_eq(ev("qty / 2"), Value.Float(1.5));
+    assert_eq(ev("-qty"), Value.Int(-3));
+    assert_eq(ev("\"a\" + \"b\""), Value.Str("ab"));
+    assert_eq(ev("`unit price` * 2"), Value.Int(20));
+}
+
+@test
+fn logic_and_comparison() {
+    assert_eq(ev("qty > 2 && city == \"Madrid\""), Value.Bool(true));
+    assert_eq(ev("qty > 5 || city == 'Lima'"), Value.Bool(false));
+    assert_eq(ev("qty > 5 or not (city == 'Lima')"), Value.Bool(true));
+    assert_eq(ev("price >= 49.9 and price <= 50"), Value.Bool(true));
+    assert_eq(ev("1 == 1.0"), Value.Bool(true));
+    assert_eq(ev("city != \"Madrid\""), Value.Bool(false));
+}
+
+@test
+fn nulls_propagate() {
+    assert_eq(ev("discount + 1"), Value.Null);
+    assert_eq(ev("discount > 1"), Value.Null);
+    assert_eq(ev("discount == null"), Value.Bool(true));
+    assert_eq(ev("coalesce(discount, 0) + 1"), Value.Int(1));
+    assert_eq(ev("qty / 0"), Value.Null);
+    assert_eq(ev("!discount"), Value.Null);
+}
+
+@test
+fn functions() {
+    assert_eq(ev("upper(city)"), Value.Str("MADRID"));
+    assert_eq(ev("len(city)"), Value.Int(6));
+    assert_eq(ev("round(price)"), Value.Float(50.0));
+    assert_eq(ev("round(price * 1.21, 2)"), Value.Float(60.38));
+    assert_eq(ev("starts_with(lower(city), \"ma\")"), Value.Bool(true));
+    assert_eq(ev("if(qty > 2, \"many\", \"few\")"), Value.Str("many"));
+    assert_eq(ev("int(\"42\") + 1"), Value.Int(43));
+    assert_eq(ev("text(qty) + \"x\""), Value.Str("3x"));
+    assert_eq(ev("abs(-2)"), Value.Int(2));
+}
+
+@test
+fn mistakes_are_named() {
+    assert(err("nope > 1").contains("no column 'nope'"));
+    assert(err("frobnicate(qty)").contains("unknown function 'frobnicate'"));
+    assert(err("price > \"10\"").contains("cannot compare float"));
+    assert(err("city * 2").contains("needs numbers"));
+    assert(err("qty >").contains("unexpected end"));
+    assert(err("qty 3").contains("unexpected text"));
+    assert(err("\"open").contains("unterminated"));
+    assert(err("upper(qty)").contains("needs text"));
+    assert(err("if(1, 2)").contains("takes 3"));
+    assert(err("qty # 2").contains("unexpected '#'"));
+}

@@ -1,0 +1,177 @@
+// Queries over a small table: every step, and how they compose.
+
+import std/fs;
+import ops;
+import output;
+import query;
+import table;
+import value;
+from table import Table;
+from value import Value;
+
+const SALES: string = `id,city,product,price,qty,discount
+1,Madrid,keyboard,49.9,2,
+2,Santiago,mouse,19.5,5,10
+3,Madrid,monitor,229,1,
+4,Lima,keyboard,49.9,3,5
+5,Santiago,monitor,229,2,
+6,Madrid,mouse,19.5,1,
+`;
+
+fn sales() -> Table {
+    table.from_csv(SALES).unwrap()
+}
+
+fn q(src: string) -> Table {
+    ops.run(sales(), query.parse(src).unwrap()).unwrap()
+}
+
+fn column(t: Table, name: string) -> [string] {
+    let i = table.index_of(t, name).unwrap();
+    t.rows.map(fn(r: [Value]) -> string { to_string(r[i]) })
+}
+
+fn fails(src: string) -> string {
+    match (query.parse(src)) {
+        Result.Err(e) => e,
+        Result.Ok(steps) => match (ops.run(sales(), steps)) {
+            Result.Err(e) => e,
+            Result.Ok(_) => panic("'${src}' did not fail"),
+        },
+    }
+}
+
+@test
+fn loading_infers_kinds() {
+    let t = sales();
+    assert_eq(t.names, ["id", "city", "product", "price", "qty", "discount"]);
+    let kinds = t.kinds.map(fn(k: value.Kind) -> string { value.kind_name(k) });
+    assert_eq(kinds, ["int", "text", "text", "float", "int", "int"]);
+    assert_eq(t.rows.len(), 6);
+    assert(table.from_csv("a,b\n1,2,3\n").is_err());
+    assert(table.from_csv("").is_err());
+}
+
+@test
+fn where_select_derive() {
+    assert_eq(column(q("where city == \"Madrid\" && qty > 1"), "id"), ["1"]);
+    let t = q("derive total = price * qty | select id, total | where total > 100");
+    assert_eq(t.names, ["id", "total"]);
+    assert_eq(column(t, "id"), ["3", "4", "5"]);
+    // derive over an existing name replaces it.
+    assert_eq(column(q("derive qty = qty * 10 | limit 2"), "qty"), ["20", "50"]);
+}
+
+@test
+fn grouping_and_aggregates() {
+    let t = q(
+        "group city: count(), sum(qty), mean(price), min(product), max(price), distinct(product), count(discount)"
+    );
+    assert_eq(
+        t.names,
+        [
+            "city",
+            "count",
+            "sum_qty",
+            "mean_price",
+            "min_product",
+            "max_price",
+            "distinct_product",
+            "count_discount"
+        ]
+    );
+    // Groups keep the order in which their keys first appear.
+    assert_eq(column(t, "city"), ["Madrid", "Santiago", "Lima"]);
+    assert_eq(column(t, "count"), ["3", "2", "1"]);
+    assert_eq(column(t, "sum_qty"), ["4", "7", "3"]);
+    assert_eq(column(t, "min_product"), ["keyboard", "monitor", "keyboard"]);
+    assert_eq(column(t, "max_price"), ["229", "229", "49.9"]);
+    assert_eq(column(t, "distinct_product"), ["3", "2", "1"]);
+    assert_eq(column(t, "count_discount"), ["0", "1", "1"]);
+    let whole = q("group: count(), median(qty), sum(price)");
+    assert_eq(column(whole, "count"), ["6"]);
+    assert_eq(column(whole, "median_qty"), ["2"]);
+    // Two keys, and 2 and 2.0 fall in the same group.
+    let two = ops.run(table.from_csv("a,b\n2,x\n2.0,x\n3,y\n").unwrap(), query.parse("group a, b: count()").unwrap())
+        .unwrap();
+    assert_eq(column(two, "count"), ["2", "1"]);
+}
+
+@test
+fn sorting_is_stable_with_several_keys() {
+    assert_eq(column(q("sort -price, id"), "id"), ["3", "5", "1", "4", "2", "6"]);
+    assert_eq(column(q("sort city, -qty"), "id"), ["4", "1", "3", "6", "2", "5"]);
+    // Nulls first ascending, last descending.
+    assert_eq(column(q("sort discount | limit 2"), "discount"), ["", ""]);
+    assert_eq(column(q("sort -discount | limit 2"), "discount"), ["10", "5"]);
+}
+
+@test
+fn limit_and_distinct() {
+    assert_eq(q("limit 2").rows.len(), 2);
+    assert_eq(q("limit 100").rows.len(), 6);
+    assert_eq(column(q("select city | distinct"), "city"), ["Madrid", "Santiago", "Lima"]);
+}
+
+@test
+fn joins() {
+    let dir = fs.make_temp_dir("raydata").unwrap();
+    let path = "${dir}/cities.csv";
+    fs.write_file(path, "city,country,id\nMadrid,España,99\nSantiago,Chile,98\n").unwrap();
+    let inner = q("join ${path} on city | select id, country, id_2");
+    assert_eq(column(inner, "country"), ["España", "Chile", "España", "Chile", "España"]);
+    // The other table's `id` clashes with ours: it becomes id_2.
+    assert_eq(column(inner, "id_2"), ["99", "98", "99", "98", "99"]);
+    let left = q("left join ${path} on city | where country == null");
+    assert_eq(column(left, "city"), ["Lima"]);
+    fs.remove_all(dir).unwrap();
+}
+
+@test
+fn queries_split_on_pipes_outside_quotes() {
+    assert_eq(query.split_outside_quotes("where a == \"x|y\" | limit 1", '|').len(), 2);
+    assert_eq(query.split_outside_quotes("where a > 1 || b > 2 | limit 1", '|').len(), 2);
+    assert_eq(column(q("where city == 'Lima' || qty > 4"), "id"), ["2", "4"]);
+    let steps = query.parse("where qty > 1 | sort -id | group city: sum(qty)").unwrap();
+    assert_eq(
+        steps.map(fn(s: dyn ops.Step) -> string { s.describe() }),
+        ["where qty > 1", "sort -id", "group city: sum(qty)"]
+    );
+}
+
+@test
+fn errors_name_the_step() {
+    assert(fails("frob x").contains("unknown step 'frob'"));
+    assert(fails("sort nope").contains("sort nope: no column 'nope'"));
+    assert(fails("group city: total(qty)").contains("unknown aggregate 'total'"));
+    assert(fails("group city: sum()").contains("sum() needs a column"));
+    assert(fails("group city").contains("group key"));
+    assert(fails("limit many").contains("not a number"));
+    assert(fails("derive = 1").contains("needs a name"));
+    assert(fails("where price > 'x'").contains("where price > 'x': cannot compare"));
+}
+
+@test
+fn output_formats() {
+    let t = q("select city, price | limit 2");
+    assert_eq(output.render_csv(t), "city,price\nMadrid,49.9\nSantiago,19.5\n");
+    assert_eq(
+        output.render_json(t),
+        "[\n  {\"city\":\"Madrid\",\"price\":49.9},\n  {\"city\":\"Santiago\",\"price\":19.5}\n]"
+    );
+    assert_eq(
+        output.render_markdown(t),
+        "| city | price |\n|---|---:|\n| Madrid | 49.9 |\n| Santiago | 19.5 |"
+    );
+    // Numbers right-aligned, text left-aligned, no trailing spaces.
+    assert_eq(
+        output.render_table(t),
+        "city      price\n--------  -----\nMadrid     49.9\nSantiago   19.5\n(2 rows)"
+    );
+    // CSV that needs quoting reads back the same.
+    let tricky = table.from_csv("a,b\n\"x, y\",\"say \"\"hi\"\"\"\n").unwrap();
+    let back = table.from_csv(output.render_csv(tricky)).unwrap();
+    assert_eq(column(back, "a"), ["x, y"]);
+    assert_eq(column(back, "b"), ["say \"hi\""]);
+    assert(output.render(t, "xml").is_err());
+}

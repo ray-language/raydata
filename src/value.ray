@@ -1,0 +1,237 @@
+//! A cell: null, integer, float, boolean or text. Values have a total order (null first, then
+//! booleans, numbers — integers and floats compared as numbers —, then text) so any column sorts,
+//! and integers and floats that are equal hash alike, so `2` and `2.0` group together.
+
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(int),
+    Float(float),
+    Str(string),
+}
+
+/// A row is just its cells, in column order.
+pub type Row = [Value];
+
+/// The type of a column, inferred from its cells.
+pub enum Kind {
+    Empty,
+    Bool,
+    Int,
+    Float,
+    Str,
+}
+
+pub fn kind_name(k: Kind) -> string {
+    match (k) {
+        Kind.Empty => "empty",
+        Kind.Bool => "bool",
+        Kind.Int => "int",
+        Kind.Float => "float",
+        Kind.Str => "text",
+    }
+}
+
+fn rank(v: Value) -> int {
+    match (v) {
+        Value.Null => 0,
+        Value.Bool(_) => 1,
+        Value.Int(_) => 2,
+        Value.Float(_) => 2,
+        Value.Str(_) => 3,
+    }
+}
+
+pub fn is_number(v: Value) -> bool {
+    rank(v) == 2
+}
+
+pub fn is_null(v: Value) -> bool {
+    rank(v) == 0
+}
+
+/// The value as a float (numbers; anything else is 0).
+pub fn num(v: Value) -> float {
+    match (v) {
+        Value.Int(i) => i as float,
+        Value.Float(f) => f,
+        _ => 0.0,
+    }
+}
+
+/// Whether a value counts as true in a filter: true, a non-zero number, non-empty text.
+pub fn truthy(v: Value) -> bool {
+    match (v) {
+        Value.Null => false,
+        Value.Bool(b) => b,
+        Value.Int(i) => i != 0,
+        Value.Float(f) => f != 0.0,
+        Value.Str(s) => s != "",
+    }
+}
+
+// The comparisons match one side at a time: a tuple pattern over this module's own variants
+// (`match ((self, other)) { (Value.Str(a), Value.Str(b)) => … }`) stops compiling as soon as
+// another module imports this one (finding #204).
+
+fn as_str(v: Value) -> string {
+    match (v) {
+        Value.Str(s) => s,
+        _ => "",
+    }
+}
+
+fn as_bool(v: Value) -> bool {
+    match (v) {
+        Value.Bool(b) => b,
+        _ => false,
+    }
+}
+
+fn as_int(v: Value) -> Option<int> {
+    match (v) {
+        Value.Int(i) => Option.Some(i),
+        _ => Option.None,
+    }
+}
+
+impl Eq for Value {
+    fn eq(self, other: Value) -> bool {
+        let r = rank(self);
+        if (r != rank(other)) {
+            return false;
+        }
+        if (r == 0) {
+            return true;
+        }
+        if (r == 1) {
+            return as_bool(self) == as_bool(other);
+        }
+        if (r == 3) {
+            return as_str(self) == as_str(other);
+        }
+        match (as_int(self)) {
+            Option.Some(a) => match (as_int(other)) {
+                Option.Some(b) => a == b,
+                Option.None => num(self) == num(other),
+            },
+            Option.None => num(self) == num(other),
+        }
+    }
+}
+
+impl Ord for Value {
+    fn less(self, other: Value) -> bool {
+        let ra = rank(self);
+        let rb = rank(other);
+        if (ra != rb) {
+            return ra < rb;
+        }
+        if (ra == 0) {
+            return false;
+        }
+        if (ra == 1) {
+            return !as_bool(self) && as_bool(other);
+        }
+        if (ra == 3) {
+            return as_str(self) < as_str(other);
+        }
+        match (as_int(self)) {
+            Option.Some(a) => match (as_int(other)) {
+                Option.Some(b) => a < b,
+                Option.None => num(self) < num(other),
+            },
+            Option.None => num(self) < num(other),
+        }
+    }
+}
+
+/// FNV-1a. `int` arithmetic stops the program on overflow; `u64` wraps, as a hash needs.
+fn fnv(s: string) -> int {
+    var h: u64 = 0xCBF29CE484222325;
+    let prime: u64 = 0x100000001B3 as u64;
+    for b in s.to_bytes() {
+        h = (h ^ (b as u64)) * prime;
+    }
+    h as int
+}
+
+impl Hash for Value {
+    fn hash(self) -> int {
+        match (self) {
+            Value.Null => 0,
+            Value.Bool(b) => if (b) {
+                1
+            } else {
+                2
+            },
+            Value.Int(i) => fnv("i${i}"),
+            // A float that is a whole number hashes as that integer: 2.0 == 2.
+            Value.Float(f) => if (f == ((f as int) as float)) {
+                fnv("i${f as int}")
+            } else {
+                fnv("f${f}")
+            },
+            Value.Str(s) => fnv("s${s}"),
+        }
+    }
+}
+
+impl Show for Value {
+    fn show(self) -> string {
+        match (self) {
+            Value.Null => "",
+            Value.Bool(b) => to_string(b),
+            Value.Int(i) => to_string(i),
+            Value.Float(f) => to_string(f),
+            Value.Str(s) => s,
+        }
+    }
+}
+
+/// The narrowest kind a cell's text fits: empty, bool, int, float or text.
+pub fn kind_of(cell: string) -> Kind {
+    if (cell == "") {
+        return Kind.Empty;
+    }
+    if (cell == "true" || cell == "false") {
+        return Kind.Bool;
+    }
+    if (parse_int(cell).is_some()) {
+        return Kind.Int;
+    }
+    if (parse_float(cell).is_some()) {
+        return Kind.Float;
+    }
+    Kind.Str
+}
+
+/// The kind that holds both: int and float make float, anything else mixed makes text.
+pub fn widen(a: Kind, b: Kind) -> Kind {
+    let na = kind_name(a);
+    let nb = kind_name(b);
+    if (na == "empty") {
+        return b;
+    }
+    if (nb == "empty" || na == nb) {
+        return a;
+    }
+    let numbers = ["int", "float"];
+    if (numbers.contains(na) && numbers.contains(nb)) {
+        return Kind.Float;
+    }
+    Kind.Str
+}
+
+/// A cell's text read as a column of kind `k` (empty is null whatever the kind).
+pub fn read(cell: string, k: Kind) -> Value {
+    if (cell == "") {
+        return Value.Null;
+    }
+    match (k) {
+        Kind.Bool => Value.Bool(cell == "true"),
+        Kind.Int => Value.Int(parse_int(cell).unwrap_or(0)),
+        Kind.Float => Value.Float(parse_float(cell).unwrap_or(0.0)),
+        _ => Value.Str(cell),
+    }
+}

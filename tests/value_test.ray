@@ -1,0 +1,59 @@
+// Values: their order, equality, hashing, and the kinds inferred from CSV text.
+
+import value;
+from value import Kind, Value;
+
+@test
+fn values_have_a_total_order() {
+    let xs = [
+        Value.Str("b"),
+        Value.Int(3),
+        Value.Null,
+        Value.Float(2.5),
+        Value.Bool(true),
+        Value.Str("a"),
+        Value.Bool(false),
+        Value.Int(-1)
+    ];
+    let s = sort(xs);
+    assert_eq(
+        s.map(fn(v: Value) -> string { "${v}" }),
+        ["", "false", "true", "-1", "2.5", "3", "a", "b"]
+    );
+}
+
+@test
+fn integers_and_floats_compare_as_numbers() {
+    // `.eq()`: `==` ignores `impl Eq`, and so does `assert_eq` in a native binary (#206).
+    assert(Value.Int(2).eq(Value.Float(2.0)));
+    assert(!Value.Int(2).eq(Value.Float(2.5)));
+    assert(Value.Int(2).less(Value.Float(2.5)));
+    assert_eq(Value.Int(2).hash(), Value.Float(2.0).hash());
+    assert(!Value.Int(1).eq(Value.Str("1")));
+    assert_eq(Value.Null, Value.Null);
+    assert(!Value.Null.eq(Value.Int(0)));
+}
+
+@test
+fn kinds_are_inferred_and_widened() {
+    assert_eq(value.kind_name(value.kind_of("12")), "int");
+    assert_eq(value.kind_name(value.kind_of("-1.5")), "float");
+    assert_eq(value.kind_name(value.kind_of("true")), "bool");
+    assert_eq(value.kind_name(value.kind_of("")), "empty");
+    assert_eq(value.kind_name(value.kind_of("12 kg")), "text");
+    assert_eq(value.kind_name(value.widen(Kind.Int, Kind.Float)), "float");
+    assert_eq(value.kind_name(value.widen(Kind.Empty, Kind.Int)), "int");
+    assert_eq(value.kind_name(value.widen(Kind.Int, Kind.Bool)), "text");
+    assert_eq(value.read("", Kind.Int), Value.Null);
+    assert_eq(value.read("7", Kind.Float), Value.Float(7.0));
+    assert_eq(value.read("7", Kind.Str), Value.Str("7"));
+}
+
+@test
+fn truthiness() {
+    assert(value.truthy(Value.Bool(true)));
+    assert(!value.truthy(Value.Null));
+    assert(!value.truthy(Value.Int(0)));
+    assert(value.truthy(Value.Str("x")));
+    assert(!value.truthy(Value.Str("")));
+}

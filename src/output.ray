@@ -1,0 +1,144 @@
+//! Writing a table: aligned text for the terminal, CSV, JSON (an array of objects) or Markdown.
+
+import std/csv;
+import std/json;
+import std/math;
+import std/text;
+import value;
+from std/json import ToJson;
+from table import Table;
+from value import Kind, Value;
+
+impl ToJson for Value {
+    fn to_json(self) -> string {
+        match (self) {
+            Value.Null => "null",
+            Value.Bool(b) => to_string(b),
+            Value.Int(i) => to_string(i),
+            Value.Float(f) => to_string(f),
+            Value.Str(s) => s.to_json(),
+        }
+    }
+}
+
+/// Without the trailing spaces of the last, left-aligned column.
+fn rstrip(s: string) -> string {
+    var end = s.len();
+    while (end > 0 && s[end - 1] == ' ') {
+        end = end - 1;
+    }
+    s.substring(0, end)
+}
+
+fn right_aligned(k: Kind) -> bool {
+    let n = value.kind_name(k);
+    n == "int" || n == "float"
+}
+
+/// Floats rounded to `digits` decimals, for display (CSV and JSON keep every digit).
+fn shown(v: Value, digits: int) -> string {
+    match (v) {
+        Value.Float(f) => {
+            let scale = math.pow(10.0, digits as float);
+            let r = math.round(f * scale) / scale;
+            let s = to_string(r);
+            // The rounded value can still print a long binary tail (0.1 + 0.2): cut it.
+            match (s.index_of(".")) {
+                Option.Some(dot) => if (s.len() - dot - 1 > digits && !s.contains("e")) {
+                    s.substring(0, dot + 1 + digits)
+                } else {
+                    s
+                },
+                Option.None => s,
+            }
+        },
+        other => to_string(other),
+    }
+}
+
+pub fn render_table(t: Table) -> string {
+    let cells: [[string]] = t.rows.map(fn(r: [Value]) -> [string] { r.map(fn(v: Value) -> string { shown(v, 4) }) });
+    let widths: [int] = t.names.map(fn(n: string) -> int { n.len() });
+    for r in cells {
+        for i in 0..r.len() {
+            if (r[i].len() > widths[i]) {
+                widths[i] = r[i].len();
+            }
+        }
+    }
+    let lines: [string] = [];
+    let fit = fn(s: string, i: int) -> string {
+        if (right_aligned(t.kinds[i])) {
+            text.pad_left(s, widths[i], " ")
+        } else {
+            text.pad_right(s, widths[i], " ")
+        }
+    };
+    let head: [string] = [];
+    let rule: [string] = [];
+    for i in 0..t.names.len() {
+        head.push(fit(t.names[i], i));
+        rule.push("-".repeat(widths[i]));
+    }
+    lines.push(rstrip(join(head, "  ")));
+    lines.push(join(rule, "  "));
+    for r in cells {
+        let parts: [string] = [];
+        for i in 0..r.len() {
+            parts.push(fit(r[i], i));
+        }
+        lines.push(rstrip(join(parts, "  ")));
+    }
+    lines.push("(${t.rows.len()} rows)");
+    join(lines, "\n")
+}
+
+pub fn render_csv(t: Table) -> string {
+    let rows: [[string]] = [t.names];
+    for r in t.rows {
+        rows.push(r.map(fn(v: Value) -> string { to_string(v) }));
+    }
+    csv.write_csv(rows)
+}
+
+pub fn render_json(t: Table) -> string {
+    let items: [string] = [];
+    for r in t.rows {
+        var o = json.obj();
+        for i in 0..t.names.len() {
+            o = o.field(t.names[i], r[i]);
+        }
+        // `o.render()` would find this module's `render` first: UFCS resolves module-locally.
+        items.push(json.render(o));
+    }
+    "[\n  ${join(items, ",\n  ")}\n]"
+}
+
+pub fn render_markdown(t: Table) -> string {
+    let esc = fn(s: string) -> string { s.replace("|", "\\|") };
+    let lines: [string] = [];
+    lines.push("| ${join(t.names.map(esc), " | ")} |");
+    let aligns: [string] = [];
+    for k in t.kinds {
+        aligns.push(if (right_aligned(k)) { "---:" } else { "---" });
+    }
+    lines.push("|${join(aligns, "|")}|");
+    for r in t.rows {
+        lines.push("| ${join(r.map(fn(v: Value) -> string { esc(shown(v, 4)) }), " | ")} |");
+    }
+    join(lines, "\n")
+}
+
+pub fn render(t: Table, format: string) -> Result<string, string> {
+    if (format == "table") {
+        Result.Ok(render_table(t))
+    } else if (format == "csv") {
+        Result.Ok(render_csv(t))
+    } else if (format == "json") {
+        Result.Ok(render_json(t))
+    } else if (format == "md") {
+        Result.Ok(render_markdown(t))
+    } else {
+        Result.Err("unknown format '${format}' (table, csv, json, md)")
+    }
+}
