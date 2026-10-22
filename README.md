@@ -113,7 +113,7 @@ La memoria se va sobre todo en `csv.parse_csv`, que devuelve todas las celdas co
 
 | Qué | Estado |
 |---|---|
-| Valores, expresiones, pasos, consultas y salidas | **18 tests** en VM y nativo (raylang 1.27.65) |
+| Valores, expresiones, pasos, consultas y salidas | **18 tests** en VM y nativo (raylang 1.27.73) |
 | Lectura | CSV en memoria; sin streaming |
 
 Pendiente: leer el CSV en streaming (`csv.parser`/`feed`), fechas como tipo, `pivot`, y ventanas
@@ -121,18 +121,21 @@ Pendiente: leer el CSV en streaming (`csv.parser`/`feed`), fechas como tipo, `pi
 
 ## Hallazgos de dogfood
 
-En `findings/open/raydata-1.27.65.md` del directorio de las apps:
+En `findings/` del directorio de las apps (`closed/2026-10/raydata-1.27.65.md`, y la re-medición
+en `open/raydata-1.27.73.md`). Los cuatro quedaron arreglados en raylang 1.27.73, y raydata dejó
+los rodeos:
 
-1. **#206 [B]** `==` y `!=` ignoran `impl Eq` en enums y structs: comparan la estructura.
-   `Value.Int(2) == Value.Float(2.0)` daba `false` aunque `eq()` diga `true`. También lo ignora
-   `[a].contains(b)`, y `assert_eq` lo ignora solo en nativo. `==` sobre un `T: Eq` no compila.
-   raydata usa `.eq()`.
-2. **#204 [B]** Un `match` sobre una tupla con variantes del enum del propio módulo deja de compilar
-   cuando otro módulo lo importa, con el error atribuido al otro archivo. Ese `match` era el
-   `impl Eq/Ord` natural de `Value`, y raydata usa `match` anidados en su lugar.
-3. **#203 [D]** `@derive(ToJson)` sin `from std/json import ToJson` da «trait 'ToJson' not
-   declared» en la línea 1, y `llms.txt` no dice que haga falta el import.
-4. **#205 [D]** `ray doc Ord` (y `Eq`, `Hash`, `Show`…) no encuentra los traits del preludio.
+1. **#206 [B]** ✅ `==` y `!=` ignoraban `impl Eq` en enums y structs: `Value.Int(2) ==
+   Value.Float(2.0)` daba `false`, y `assert_eq` lo ignoraba en nativo. raydata usaba `.eq()`;
+   ahora `==`. `[a].contains(b)` sigue comparando la estructura, como dice la doc.
+2. **#204 [B]** ✅ Un `match` sobre una tupla con variantes del enum del propio módulo dejaba de
+   compilar cuando otro módulo lo importaba. Era el `impl Eq/Ord` natural de `Value`, que usaba
+   `match` anidados; ahora es ese `match`.
+3. **#203 [D]** ✅ `@derive(ToJson)` sin `from std/json import ToJson` daba «trait 'ToJson' not
+   declared» en la línea 1. Ahora señala el `@derive` y dice qué importar.
+4. **#205 [D]** ✅ `ray doc Ord` (y `Eq`, `Hash`, `Show`…) no encontraba los traits del preludio.
+5. **#227 [D]** (con 1.27.73) `llms.txt` se contradice sobre `==` en un `T: Eq`, y `ray doc Eq` sigue
+   hablando de igualdad estructural.
 
 Lo que salió bien: `dyn Trait` en arrays, en `Result` y como valor de retorno; los genéricos con
 bounds y closures, iguales en VM y nativo a la primera; `impl Ord` para un enum usado por `sort` y

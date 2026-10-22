@@ -70,78 +70,31 @@ pub fn truthy(v: Value) -> bool {
     }
 }
 
-// The comparisons match one side at a time: a tuple pattern over this module's own variants
-// (`match ((self, other)) { (Value.Str(a), Value.Str(b)) => … }`) stops compiling as soon as
-// another module imports this one (finding #204).
-
-fn as_str(v: Value) -> string {
-    match (v) {
-        Value.Str(s) => s,
-        _ => "",
-    }
-}
-
-fn as_bool(v: Value) -> bool {
-    match (v) {
-        Value.Bool(b) => b,
-        _ => false,
-    }
-}
-
-fn as_int(v: Value) -> Option<int> {
-    match (v) {
-        Value.Int(i) => Option.Some(i),
-        _ => Option.None,
-    }
-}
-
 impl Eq for Value {
     fn eq(self, other: Value) -> bool {
-        let r = rank(self);
-        if (r != rank(other)) {
-            return false;
-        }
-        if (r == 0) {
-            return true;
-        }
-        if (r == 1) {
-            return as_bool(self) == as_bool(other);
-        }
-        if (r == 3) {
-            return as_str(self) == as_str(other);
-        }
-        match (as_int(self)) {
-            Option.Some(a) => match (as_int(other)) {
-                Option.Some(b) => a == b,
-                Option.None => num(self) == num(other),
-            },
-            Option.None => num(self) == num(other),
+        match ((self, other)) {
+            (Value.Null, Value.Null) => true,
+            (Value.Bool(a), Value.Bool(b)) => a == b,
+            (Value.Int(a), Value.Int(b)) => a == b,
+            (Value.Str(a), Value.Str(b)) => a == b,
+            // An int and a float compare as numbers: 2 == 2.0.
+            _ => is_number(self) && is_number(other) && num(self) == num(other),
         }
     }
 }
 
 impl Ord for Value {
+    /// Null < booleans < numbers < text; inside a kind, the natural order.
     fn less(self, other: Value) -> bool {
-        let ra = rank(self);
-        let rb = rank(other);
-        if (ra != rb) {
-            return ra < rb;
-        }
-        if (ra == 0) {
-            return false;
-        }
-        if (ra == 1) {
-            return !as_bool(self) && as_bool(other);
-        }
-        if (ra == 3) {
-            return as_str(self) < as_str(other);
-        }
-        match (as_int(self)) {
-            Option.Some(a) => match (as_int(other)) {
-                Option.Some(b) => a < b,
-                Option.None => num(self) < num(other),
+        match ((self, other)) {
+            (Value.Bool(a), Value.Bool(b)) => !a && b,
+            (Value.Int(a), Value.Int(b)) => a < b,
+            (Value.Str(a), Value.Str(b)) => a < b,
+            _ => if (rank(self) != rank(other)) {
+                rank(self) < rank(other)
+            } else {
+                is_number(self) && num(self) < num(other)
             },
-            Option.None => num(self) < num(other),
         }
     }
 }

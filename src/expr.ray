@@ -317,13 +317,12 @@ fn arith(op: string, a: Value, b: Value) -> Result<Value, string> {
 }
 
 fn compare(op: string, a: Value, b: Value) -> Result<Value, string> {
-    // `.eq()`, not `==`: the operator ignores `impl Eq for Value` and would say 2 != 2.0
-    // (finding #206).
+    // `==` is `impl Eq for Value`: 2 == 2.0.
     if (op == "==") {
-        return Result.Ok(Value.Bool(a.eq(b)));
+        return Result.Ok(Value.Bool(a == b));
     }
     if (op == "!=") {
-        return Result.Ok(Value.Bool(!a.eq(b)));
+        return Result.Ok(Value.Bool(a != b));
     }
     if (value.is_null(a) || value.is_null(b)) {
         return Result.Ok(Value.Null);

@@ -24,14 +24,19 @@ fn values_have_a_total_order() {
 
 @test
 fn integers_and_floats_compare_as_numbers() {
-    // `.eq()`: `==` ignores `impl Eq`, and so does `assert_eq` in a native binary (#206).
-    assert(Value.Int(2).eq(Value.Float(2.0)));
-    assert(!Value.Int(2).eq(Value.Float(2.5)));
+    assert(Value.Int(2) == Value.Float(2.0));
+    assert_eq(Value.Int(2), Value.Float(2.0));
+    assert(Value.Int(2) != Value.Float(2.5));
     assert(Value.Int(2).less(Value.Float(2.5)));
+    assert(Value.Float(1.5).less(Value.Int(2)));
     assert_eq(Value.Int(2).hash(), Value.Float(2.0).hash());
-    assert(!Value.Int(1).eq(Value.Str("1")));
+    assert(Value.Int(1) != Value.Str("1"));
     assert_eq(Value.Null, Value.Null);
-    assert(!Value.Null.eq(Value.Int(0)));
+    assert(Value.Null != Value.Int(0));
+    assert(Value.Null.less(Value.Bool(false)));
+    assert(Value.Bool(true).less(Value.Int(-5)));
+    assert(Value.Int(9).less(Value.Str("")));
+    assert(!Value.Str("b").less(Value.Str("a")));
 }
 
 @test

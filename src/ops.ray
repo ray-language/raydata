@@ -29,8 +29,7 @@ impl Eq for Key {
             return false;
         }
         for i in 0..self.vals.len() {
-            // `.eq()`: `!=` would compare the variants, not use `impl Eq for Value` (#206).
-            if (!self.vals[i].eq(other.vals[i])) {
+            if (self.vals[i] != other.vals[i]) {
                 return false;
             }
         }
