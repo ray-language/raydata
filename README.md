@@ -96,24 +96,28 @@ make demo          # unas consultas sobre examples/
 
 ## Rendimiento
 
-Binario nativo en un MacBook (Apple Silicon), CSV generado de 7 columnas:
+Binario nativo de raylang 1.27.76 en un MacBook (Apple Silicon), CSV generado de 7 columnas
+(`id,date,city,product,price,qty,discount`). Tiempo total de cada orden, con la carga incluida, y la
+memoria máxima:
 
 | | 100 000 filas (4,3 MB) | 1 000 000 filas (44 MB) |
 |---|---:|---:|
-| cargar (inferir y convertir) | 0,6 s · 95 MB | 1,8 s · 884 MB |
-| `derive` + `group` de 2 claves con `median` + `sort` | 0,3 s | 3,7 s |
-| `sort` por 2 columnas | 0,4 s | 4,5 s |
-| `where` | 0,2 s | 2,0 s |
+| cargar (inferir y convertir; `limit 1`) | 0,16 s · 94 MB | 1,6 s · 884 MB |
+| `derive` + `group city, product: median(…), count()` + `sort` | 0,27 s · 106 MB | 2,9 s · 919 MB |
+| `sort city, -price` | 0,32 s | 4,2 s |
+| `where qty >= 5 && price > 100` | 0,18 s | 1,8 s |
 
 La memoria se va sobre todo en `csv.parse_csv`, que devuelve todas las celdas como `[[string]]`:
 610 MB para el millón de filas, antes de convertirlas en valores. En la VM, 100 000 filas cargan en
-2,1 s y la consulta de grupo tarda 5,3 s.
+2,0 s y la consulta de grupo tarda 4,5 s. Con raylang 1.27.65 las cifras eran parecidas o algo
+peores: el millón de filas cargaba en 1,8 s, se ordenaba en 4,5 s y se filtraba en 2,0 s, y en la VM
+la consulta de grupo tardaba 5,3 s.
 
 ## Estado
 
 | Qué | Estado |
 |---|---|
-| Valores, expresiones, pasos, consultas y salidas | **18 tests** en VM y nativo (raylang 1.27.73) |
+| Valores, expresiones, pasos, consultas y salidas | **18 tests** en VM y nativo (raylang 1.27.76) |
 | Lectura | CSV en memoria; sin streaming |
 
 Pendiente: leer el CSV en streaming (`csv.parser`/`feed`), fechas como tipo, `pivot`, y ventanas
@@ -121,9 +125,9 @@ Pendiente: leer el CSV en streaming (`csv.parser`/`feed`), fechas como tipo, `pi
 
 ## Hallazgos de dogfood
 
-En `findings/` del directorio de las apps (`closed/2026-10/raydata-1.27.65.md`, y la re-medición
-en `open/raydata-1.27.73.md`). Los cuatro quedaron arreglados en raylang 1.27.73, y raydata dejó
-los rodeos:
+En `findings/` del directorio de las apps (`closed/2026-10/raydata-1.27.65.md`, y las re-mediciones
+en `closed/2026-10/raydata-1.27.73.md` y `open/raydata-1.27.75.md`). Los cuatro primeros quedaron
+arreglados en raylang 1.27.73, y raydata dejó los rodeos:
 
 1. **#206 [B]** ✅ `==` y `!=` ignoraban `impl Eq` en enums y structs: `Value.Int(2) ==
    Value.Float(2.0)` daba `false`, y `assert_eq` lo ignoraba en nativo. raydata usaba `.eq()`;
@@ -134,8 +138,8 @@ los rodeos:
 3. **#203 [D]** ✅ `@derive(ToJson)` sin `from std/json import ToJson` daba «trait 'ToJson' not
    declared» en la línea 1. Ahora señala el `@derive` y dice qué importar.
 4. **#205 [D]** ✅ `ray doc Ord` (y `Eq`, `Hash`, `Show`…) no encontraba los traits del preludio.
-5. **#227 [D]** (con 1.27.73) `llms.txt` se contradice sobre `==` en un `T: Eq`, y `ray doc Eq` sigue
-   hablando de igualdad estructural.
+5. **#227 [D]** ✅ Con 1.27.73, `llms.txt` se contradecía sobre `==` en un `T: Eq`, y `ray doc Eq`
+   seguía hablando de igualdad estructural. Corregido en 1.27.75.
 
 Lo que salió bien: `dyn Trait` en arrays, en `Result` y como valor de retorno; los genéricos con
 bounds y closures, iguales en VM y nativo a la primera; `impl Ord` para un enum usado por `sort` y
