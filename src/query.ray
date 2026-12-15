@@ -2,6 +2,7 @@
 //!
 //!   where qty > 2 | derive total = price * qty | group city: sum(total), count() | sort -sum_total | limit 5
 
+import std/fs;
 import ops;
 from ops import AggSpec, SortKey, Step;
 
@@ -61,7 +62,7 @@ fn after(s: string, word: string) -> string {
     s.substring(word.len(), s.len()).trim()
 }
 
-fn parse_step(text: string) -> Result<dyn Step, string> {
+fn parse_step(text: string, files: Option<[string]>) -> Result<dyn Step, string> {
     let s = text.trim();
     // The leading word: `group:` (a group without keys) is the word `group`.
     var end = 0;
@@ -119,9 +120,18 @@ fn parse_step(text: string) -> Result<dyn Step, string> {
         let left = word == "left";
         let body = if (left) { after(after(s, "left"), "join") } else { after(s, "join") };
         let on = body.last_index_of(" on ").ok_or("join: write it as join FILE on column")?;
+        let path = body.substring(0, on).trim();
+        match (files) {
+            Option.Some(allowed) => if (!listed(path, allowed)) {
+                return Result.Err(
+                    "join: '${path}' is not one of the files that can be read (${join(allowed, ", ")})"
+                );
+            },
+            Option.None => { },
+        }
         return Result.Ok(
             ops.Join {
-                path: body.substring(0, on).trim(),
+                path: path,
                 on: body.substring(on + 4, body.len()).trim(),
                 left: left
             }
@@ -132,13 +142,28 @@ fn parse_step(text: string) -> Result<dyn Step, string> {
     )
 }
 
+/// Whether `path` names one of `allowed`, by real path (so ./a.csv and a.csv are the same file).
+fn listed(path: string, allowed: [string]) -> bool {
+    let real = fs.real_path(path).unwrap_or("");
+    if (real == "") {
+        return false;
+    }
+    allowed.any(fn(a: string) -> bool { fs.real_path(a).unwrap_or("") == real })
+}
+
 pub fn parse(q: string) -> Result<[dyn Step], string> {
+    parse_in(q, Option.None)
+}
+
+/// Like `parse`, and with `files`, a join can only read one of them: a query cannot reach any
+/// other file.
+pub fn parse_in(q: string, files: Option<[string]>) -> Result<[dyn Step], string> {
     let steps: [dyn Step] = [];
     if (q.trim() == "") {
         return Result.Ok(steps);
     }
     for part in split_outside_quotes(q, '|') {
-        steps.push(parse_step(part)?);
+        steps.push(parse_step(part, files)?);
     }
     Result.Ok(steps)
 }

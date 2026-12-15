@@ -124,6 +124,15 @@ fn joins() {
     assert_eq(column(inner, "id_2"), ["99", "98", "99", "98", "99"]);
     let left = q("left join ${path} on city | where country == null");
     assert_eq(column(left, "city"), ["Lima"]);
+    // With a list of files, a join reads only those (by real path).
+    assert(query.parse_in("join ${dir}/./cities.csv on city", Option.Some([path])).is_ok());
+    let err = match (query.parse_in("join /etc/hosts on city", Option.Some([path]))) {
+        Result.Err(e) => e,
+        Result.Ok(_) => panic("a join outside the list was allowed"),
+    };
+    assert(err.contains("'/etc/hosts' is not one of the files that can be read"));
+    assert(query.parse_in("join ${dir}/missing.csv on city", Option.Some([path])).is_err());
+    assert(query.parse_in("left join ${path} on city", Option.Some([])).is_err());
     fs.remove_all(dir).unwrap();
 }
 

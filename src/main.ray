@@ -14,8 +14,9 @@ import table;
 
 const VERSION: string = "0.1.0";
 
-const USAGE: string = `usage: raydata FILE [QUERY] [-f table|csv|json|md] [--schema] [--explain]
+const USAGE: string = `usage: raydata FILE [QUERY] [-f table|csv|json|md] [--schema] [--explain] [--files A,B]
   FILE is a CSV file with a header row, or - for stdin. Column types are inferred.
+  --files A,B: a join can only read these files (for a query someone else wrote).
 
   QUERY is a list of steps separated by |:
     where EXPR                 keep the rows where EXPR is true
@@ -82,6 +83,7 @@ fn run(argv: [string]) -> Result<int, string> {
     var format = "table";
     var show_schema = false;
     var explain = false;
+    var files: Option<[string]> = Option.None;
     let rest: [string] = [];
     var i = 0;
     while (i < argv.len()) {
@@ -91,6 +93,11 @@ fn run(argv: [string]) -> Result<int, string> {
             i = i + 1;
         } else if (a == "--schema") {
             show_schema = true;
+        } else if (a == "--files" && i + 1 < argv.len()) {
+            files = Option.Some(
+                argv[i + 1].split(",").map(fn(f: string) -> string { f.trim() }).filter(fn(f: string) -> bool { f != "" })
+            );
+            i = i + 1;
         } else if (a == "--explain") {
             explain = true;
         } else if (a == "--version") {
@@ -104,7 +111,7 @@ fn run(argv: [string]) -> Result<int, string> {
     if (rest.len() == 0 || rest.len() > 2) {
         return Result.Err(USAGE);
     }
-    let steps = query.parse(if (rest.len() == 2) { rest[1] } else { "" })?;
+    let steps = query.parse_in(if (rest.len() == 2) { rest[1] } else { "" }, files)?;
     if (explain) {
         for s in steps {
             print(s.describe());

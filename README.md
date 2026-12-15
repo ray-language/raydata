@@ -17,12 +17,14 @@ Lima            193.215      2      27.075
 ```
 
 ```
-raydata FILE [QUERY] [-f table|csv|json|md] [--schema] [--explain]
+raydata FILE [QUERY] [-f table|csv|json|md] [--schema] [--explain] [--files A,B]
 ```
 
 `FILE` es un CSV con cabecera, o `-` para leer de stdin. `--schema` muestra el tipo inferido de cada
 columna, sus nulos, valores distintos, mínimo y máximo (del resultado de la consulta, si hay una).
-`--explain` muestra los pasos sin leer nada.
+`--explain` muestra los pasos sin leer nada. `--files A,B` es para una consulta que escribe otro
+(un modelo, en rayask): un `join` solo puede leer esos archivos (comparados por su ruta real) y
+cualquier otro es un error al parsear, antes de leer nada.
 
 ## La consulta
 
